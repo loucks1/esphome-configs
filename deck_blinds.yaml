@@ -1,130 +1,85 @@
 # Deck blind package for the Directolor ESP32.
 #
-# Tilt-before-move (firmware, not Home Assistant):
-# The slats must be open before the blind itself will move. open_action and
-# close_action of each time_based blind are the only path HA, the group cover,
-# scripts, and set-position use, so the check cannot be skipped. Stop does not
-# open the tilt. Tilt open/close only transmit; they never command a blind, so
-# this cannot recurse.
+# The slats must be open before the blind will move. Every open, close, and
+# set_position runs the same per-side script (mode: restart):
+#   1. Always transmit that side's tilt-open code, even when the tilt is
+#      already believed open and even when the blind command is Close.
+#   2. Wait deck_blind_tilt_duration (the mechanical tilt, 2s).
+#   3. Transmit the blind open or close code.
+#   4. Start the internal time_based cover, which only estimates position.
+# A repeat press restarts that script, so the tilt code, the 2s wait, and the
+# blind code are sent again and the estimator's travel clock starts over.
+# Stop, or a command in the other direction, aborts the script first. Stop
+# transmits the stop code only: no tilt-open in front of it.
 #
-# Timing:
-# time_based starts its position integrator in start_direction_() before these
-# actions run. A delay inside the action would otherwise count as travel.
-# While the tilt opens, the matching duration is stretched to
-# deck_blind_timer_pause_ms (24h). Elapsed wait then adds a negligible fraction
-# of travel. The real duration is restored immediately before the blind's RF
-# command, so the configured 50s/52s starts with the motor. Stop, or a reverse
-# command, aborts the waiting action (so the RF is not sent) and restores the
-# real durations.
+# time_based cannot be the entity Home Assistant controls. Its
+# start_direction_() returns without transmitting when the new direction
+# equals current_operation, and set_position to the position it already has
+# transmits nothing. The entities HA sees are template covers with the same
+# name and id as before. In ESPHome 2026.11 the object_id is not a separate
+# field: EntityBase::write_object_id_to() is snake_case + sanitize of the
+# name, and the preference key is the FNV-1 of that object_id. Keeping
+# "Deck Blind Left" / id deck_blind_left therefore keeps
+# cover.<node>_deck_blind_left and restores the position the old time_based
+# cover saved. The node name directolor-esphome is what makes the Home
+# Assistant entity_id cover.directolor_esphome_deck_blind_left.
 #
-# The tilt covers are optimistic, so their reported position becomes open as
-# soon as the command is accepted. Waiting on that position would return
-# immediately. left_tilt_settled / right_tilt_settled become true only after
-# deck_blind_tilt_duration, which is the previous fixed 2s open delay.
+# The internal time_based covers are position estimators only. Their
+# open/close/stop actions do not transmit. Partial-position stop bursts are
+# sent from the move script once the estimator goes idle. Full travel does
+# not send stop: has_built_in_endstop is set, and the motor hits the endstop.
+# manual_control stays off so a repeated open at the open endstop does not
+# flip the estimated position back to closed and replay the whole travel.
 #
-# Restore:
-# time_based has no restore_mode key. setup() always applies the saved position
-# and does not run open/close/stop, so a reboot does not move a blind.
-# Template covers use restore_mode RESTORE (not RESTORE_AND_CALL, which would
-# repeat the last command and transmit). Nothing in on_boot transmits.
+# One 433 MHz transmitter (GPIO14, non_blocking) is shared with the living-room
+# fan. directolor_rf_transmit is mode: queued and does not finish until
+# remote_transmitter's on_complete fires, so the next burst starts only when
+# the previous one has left the air. Callers do not add a gap on top of that.
+# A blind move tags each burst with a per-side epoch; stop and reverse bump
+# the epoch so a burst that is still queued, but not yet on the air, is
+# dropped instead of going out after the new command.
+#
+# Tilt close still refuses to transmit unless that blind is believed closed.
+# Tilt open always transmits. After a real full close the estimator's
+# on_closed closes the tilt. Nothing in on_boot transmits. Positions are
+# restored and the motors are not commanded.
+#
+# deck_blind_retries is set by the device YAML, not here.
 
 substitutions:
   # How long the slats take to finish opening. Override from the device config.
   deck_blind_tilt_duration: 2s
-  # Safety net for wait_until. Longer than the tilt travel.
-  deck_blind_tilt_wait_timeout: 8s
   # Milliseconds matching the open_duration / close_duration values below.
   deck_blind_left_open_ms: "50000"
   deck_blind_left_close_ms: "50000"
   deck_blind_right_open_ms: "50000"
   deck_blind_right_close_ms: "52000"
-  # Integrator pause while the tilt opens. 24h keeps the added travel tiny and
-  # fits in a signed 32-bit millisecond count.
-  deck_blind_timer_pause_ms: "86400000"
 
 remote_transmitter:
+  id: directolor_transmitter
   pin: GPIO14
   # RF uses a 100% carrier signal
   carrier_duty_percent: 100%
   non_blocking: true
+  on_complete:
+    then:
+      - lambda: 'id(directolor_rf_done) += 1;'
 
 globals:
   - id: left_closed_issued
     type: bool
     # Remember that the blind reached closed, so a later tilt-close is allowed.
-    # Restoring the flag does not transmit; tilt RF is gated on boot_complete.
+    # Restoring the flag does not transmit.
     restore_value: true
     initial_value: "false"
   - id: right_closed_issued
     type: bool
     restore_value: true
     initial_value: "false"
-  - id: saved_fan_speed
-    type: int
-    # Last speed the living-room fan actions should return to. Restoring this
-    # integer does not turn the fan on or transmit.
-    restore_value: true
-    initial_value: "0"
   - id: directolor_blinds_boot_complete
     type: bool
     restore_value: false
     initial_value: "false"
-  - id: left_tilt_settled
-    type: bool
-    restore_value: false
-    initial_value: "false"
-  - id: right_tilt_settled
-    type: bool
-    restore_value: false
-    initial_value: "false"
-  - id: left_tilt_gen
-    type: int
-    restore_value: false
-    initial_value: "0"
-  - id: left_tilt_active
-    type: int
-    restore_value: false
-    initial_value: "0"
-  - id: right_tilt_gen
-    type: int
-    restore_value: false
-    initial_value: "0"
-  - id: right_tilt_active
-    type: int
-    restore_value: false
-    initial_value: "0"
-  - id: left_open_gen
-    type: int
-    restore_value: false
-    initial_value: "0"
-  - id: left_open_active
-    type: int
-    restore_value: false
-    initial_value: "0"
-  - id: left_close_gen
-    type: int
-    restore_value: false
-    initial_value: "0"
-  - id: left_close_active
-    type: int
-    restore_value: false
-    initial_value: "0"
-  - id: right_open_gen
-    type: int
-    restore_value: false
-    initial_value: "0"
-  - id: right_open_active
-    type: int
-    restore_value: false
-    initial_value: "0"
-  - id: right_close_gen
-    type: int
-    restore_value: false
-    initial_value: "0"
-  - id: right_close_active
-    type: int
-    restore_value: false
-    initial_value: "0"
   - id: left_suppress_autoclose
     type: bool
     restore_value: false
@@ -133,19 +88,459 @@ globals:
     type: bool
     restore_value: false
     initial_value: "false"
+  - id: left_estimator_synced
+    type: bool
+    restore_value: false
+    initial_value: "false"
+  - id: right_estimator_synced
+    type: bool
+    restore_value: false
+    initial_value: "false"
+  - id: left_move_closing
+    type: bool
+    restore_value: false
+    initial_value: "false"
+  - id: right_move_closing
+    type: bool
+    restore_value: false
+    initial_value: "false"
+  - id: left_move_epoch
+    type: int
+    restore_value: false
+    initial_value: "0"
+  - id: right_move_epoch
+    type: int
+    restore_value: false
+    initial_value: "0"
+  - id: directolor_rf_seq
+    type: int
+    restore_value: false
+    initial_value: "0"
+  - id: directolor_rf_done
+    type: int
+    restore_value: false
+    initial_value: "0"
+  - id: directolor_rf_done_seq
+    type: int
+    restore_value: false
+    initial_value: "0"
+  - id: directolor_rf_expect
+    type: int
+    restore_value: false
+    initial_value: "0"
+  - id: directolor_rf_stale
+    type: bool
+    restore_value: false
+    initial_value: "false"
+  - id: directolor_rf_sent
+    type: bool
+    restore_value: false
+    initial_value: "false"
+  - id: left_rf_token
+    type: int
+    restore_value: false
+    initial_value: "0"
+  - id: right_rf_token
+    type: int
+    restore_value: false
+    initial_value: "0"
 
 esphome:
   on_boot:
-    # After cover setup has restored positions. Copies that state into the
-    # tilt-settled and closed-issued flags. Does not open, close, or transmit.
+    # After cover setup has restored positions. Copies closed-issued from the
+    # restored position. Does not open, close, or transmit.
     priority: -100
     then:
       - lambda: |-
-          id(left_tilt_settled) = id(deck_blind_left_tilt).position >= 0.99f;
-          id(right_tilt_settled) = id(deck_blind_right_tilt).position >= 0.99f;
           id(left_closed_issued) = id(deck_blind_left).position <= 0.001f;
           id(right_closed_issued) = id(deck_blind_right).position <= 0.001f;
           id(directolor_blinds_boot_complete) = true;
+
+script:
+  # command:
+  #   1 left tilt open    2 left tilt close
+  #   3 left blind open   4 left blind close   5 left blind stop
+  #   6 right tilt open   7 right tilt close
+  #   8 right blind open  9 right blind close  10 right blind stop
+  #   11 fan speed 1      12 fan speed 2       13 fan speed 3   14 fan off
+  # side 0 always sends. side 1 or 2 drops the burst when epoch no longer
+  # matches that side's move, which is how stop and reverse cancel a burst
+  # that was queued but had not started.
+  - id: directolor_rf_transmit
+    mode: queued
+    max_runs: 48
+    parameters:
+      command: int
+      token: int
+      side: int
+      epoch: int
+    then:
+      - lambda: |-
+          id(directolor_rf_expect) = id(directolor_rf_done) + 1;
+          id(directolor_rf_stale) =
+              (side == 1 && epoch != id(left_move_epoch)) ||
+              (side == 2 && epoch != id(right_move_epoch));
+          id(directolor_rf_sent) = false;
+      - if:
+          condition:
+            lambda: 'return !id(directolor_rf_stale) && command == 1;'
+          then:
+            - remote_transmitter.transmit_raw:
+                transmitter_id: directolor_transmitter
+                code: [ 4913, -1576, 374, -740, 347, -739, 374, -739, 347, -739, 374, -740, 347, -745, 368, -744, 693, -392, 368, -745, 343, -743, 717, -393, 690, -391, 366, -747, 341, -745, 368, -745, 341, -749, 368, -746, 340, -746, 372, -741, 347, -739, 373, -739, 697, -385, 721, -386, 697, -394, 366, -747, 340, -745, 367, -746, 341, -745, 367, -746, 341, -744, 724, -384, 697, -387, 368, -746, 340, -746, 367, -745, 698, -384, 721, -386, 695, -387, 719, -391, 342 ]
+                repeat: &deck_blind_repeat
+                  times: $deck_blind_retries
+                  wait_time: 10ms
+            - lambda: 'id(directolor_rf_sent) = true;'
+      - if:
+          condition:
+            lambda: 'return !id(directolor_rf_stale) && command == 2;'
+          then:
+            - remote_transmitter.transmit_raw:
+                transmitter_id: directolor_transmitter
+                code: [ 4912, -1573, 376, -740, 345, -738, 375, -741, 344, -739, 374, -742, 344, -744, 370, -746, 688, -393, 370, -747, 337, -745, 717, -396, 683, -394, 367, -748, 338, -745, 369, -747, 337, -749, 369, -748, 336, -746, 374, -743, 342, -740, 375, -740, 693, -385, 723, -389, 690, -397, 366, -749, 336, -747, 367, -750, 336, -745, 369, -748, 338, -744, 723, -389, 690, -391, 367, -749, 335, -746, 722, -388, 693, -385, 722, -390, 689, -388, 372, -745, 339 ]
+                repeat: *deck_blind_repeat
+            - lambda: 'id(directolor_rf_sent) = true;'
+      - if:
+          condition:
+            lambda: 'return !id(directolor_rf_stale) && command == 3;'
+          then:
+            - remote_transmitter.transmit_raw:
+                transmitter_id: directolor_transmitter
+                code: [ 4882, -1590, 353, -722, 399, -718, 348, -727, 394, -724, 341, -731, 391, -730, 335, -736, 740, -386, 321, -745, 381, -744, 674, -386, 731, -400, 307, -749, 378, -758, 304, -751, 378, -761, 302, -753, 377, -761, 298, -759, 372, -766, 294, -758, 720, -421, 631, -410, 717, -424, 284, -762, 369, -773, 286, -763, 369, -772, 287, -761, 370, -772, 286, -763, 723, -420, 288, -757, 374, -768, 290, -758, 723, -416, 637, -402, 724, -416, 636, -410, 367 ]
+                repeat: *deck_blind_repeat
+            - lambda: 'id(directolor_rf_sent) = true;'
+      - if:
+          condition:
+            lambda: 'return !id(directolor_rf_stale) && command == 4;'
+          then:
+            - remote_transmitter.transmit_raw:
+                transmitter_id: directolor_transmitter
+                code: [ 4909, -1572, 368, -731, 363, -729, 365, -734, 360, -731, 364, -731, 369, -725, 368, -730, 713, -376, 367, -731, 363, -728, 717, -376, 711, -381, 360, -737, 358, -713, 381, -737, 358, -737, 360, -738, 357, -733, 361, -738, 356, -735, 359, -738, 712, -375, 714, -379, 710, -379, 357, -740, 360, -730, 365, -733, 361, -731, 363, -734, 361, -730, 365, -733, 709, -386, 358, -740, 354, -735, 709, -386, 702, -383, 708, -385, 702, -384, 356, -742, 353 ]
+                repeat: *deck_blind_repeat
+            - lambda: 'id(directolor_rf_sent) = true;'
+      - if:
+          condition:
+            lambda: 'return !id(directolor_rf_stale) && command == 5;'
+          then:
+            - remote_transmitter.transmit_raw:
+                transmitter_id: directolor_transmitter
+                code: [ 4909, -1562, 376, -721, 370, -722, 374, -724, 367, -725, 371, -728, 363, -729, 368, -730, 714, -369, 376, -732, 359, -731, 714, -382, 701, -386, 356, -744, 347, -749, 349, -751, 339, -752, 349, -753, 337, -752, 347, -754, 335, -753, 345, -756, 688, -398, 693, -408, 674, -412, 330, -774, 315, -769, 336, -770, 319, -764, 336, -769, 321, -762, 338, -767, 668, -417, 331, -780, 656, -425, 321, -787, 651, -422, 326, -782, 657, -417, 329, -776, 667 ]
+                repeat: *deck_blind_repeat
+            - lambda: 'id(directolor_rf_sent) = true;'
+      - if:
+          condition:
+            lambda: 'return !id(directolor_rf_stale) && command == 6;'
+          then:
+            - remote_transmitter.transmit_raw:
+                transmitter_id: directolor_transmitter
+                code: [ 4914, -1587, 368, -767, 307, -762, 368, -767, 308, -762, 368, -767, 307, -763, 366, -765, 667, -404, 367, -766, 310, -760, 723, -409, 660, -404, 372, -763, 312, -757, 373, -761, 314, -759, 374, -767, 310, -760, 367, -768, 308, -761, 368, -767, 659, -406, 721, -409, 661, -406, 366, -767, 308, -762, 367, -735, 342, -760, 372, -762, 663, -402, 372, -762, 314, -757, 374, -760, 315, -762, 368, -765, 660, -407, 715, -413, 657, -407, 716, -415, 305 ]
+                repeat: *deck_blind_repeat
+            - lambda: 'id(directolor_rf_sent) = true;'
+      - if:
+          condition:
+            lambda: 'return !id(directolor_rf_stale) && command == 7;'
+          then:
+            - remote_transmitter.transmit_raw:
+                transmitter_id: directolor_transmitter
+                code: [ 4916, -1587, 367, -750, 337, -749, 368, -751, 336, -750, 367, -734, 354, -749, 369, -750, 692, -392, 368, -751, 336, -750, 723, -391, 690, -392, 371, -746, 341, -745, 373, -745, 342, -747, 374, -750, 337, -749, 368, -750, 337, -750, 368, -749, 689, -394, 722, -391, 691, -394, 367, -751, 335, -751, 367, -751, 336, -750, 373, -746, 692, -390, 372, -746, 342, -747, 374, -746, 341, -750, 716, -398, 685, -396, 715, -398, 685, -396, 366, -753, 335 ]
+                repeat: *deck_blind_repeat
+            - lambda: 'id(directolor_rf_sent) = true;'
+      - if:
+          condition:
+            lambda: 'return !id(directolor_rf_stale) && command == 8;'
+          then:
+            - remote_transmitter.transmit_raw:
+                transmitter_id: directolor_transmitter
+                code: [ 4889, -1575, 366, -749, 325, -749, 366, -751, 323, -748, 367, -750, 331, -742, 373, -742, 680, -392, 371, -744, 330, -743, 718, -392, 676, -396, 365, -750, 325, -749, 366, -750, 324, -753, 366, -750, 323, -750, 366, -749, 325, -750, 366, -750, 677, -390, 719, -390, 677, -394, 370, -745, 329, -745, 371, -746, 328, -745, 370, -744, 331, -749, 713, -398, 322, -754, 364, -751, 324, -750, 365, -752, 670, -395, 719, -394, 674, -392, 715, -398, 316 ]
+                repeat: *deck_blind_repeat
+            - lambda: 'id(directolor_rf_sent) = true;'
+      - if:
+          condition:
+            lambda: 'return !id(directolor_rf_stale) && command == 9;'
+          then:
+            - remote_transmitter.transmit_raw:
+                transmitter_id: directolor_transmitter
+                code: [ 4911, -1571, 368, -727, 378, -722, 369, -718, 381, -734, 358, -722, 377, -728, 365, -728, 718, -389, 351, -735, 366, -740, 701, -381, 712, -390, 348, -738, 363, -743, 350, -736, 365, -746, 349, -737, 364, -742, 349, -737, 370, -736, 356, -731, 718, -381, 707, -374, 719, -385, 355, -732, 369, -743, 348, -738, 364, -742, 349, -737, 365, -742, 699, -382, 364, -746, 349, -742, 359, -740, 707, -376, 717, -384, 702, -378, 717, -383, 354, -732, 370 ]
+                repeat: *deck_blind_repeat
+            - lambda: 'id(directolor_rf_sent) = true;'
+      - if:
+          condition:
+            lambda: 'return !id(directolor_rf_stale) && command == 10;'
+          then:
+            - remote_transmitter.transmit_raw:
+                transmitter_id: directolor_transmitter
+                code: [ 4872, -1613, 332, -769, 308, -780, 335, -786, 292, -776, 343, -760, 318, -767, 348, -752, 676, -413, 350, -748, 330, -761, 699, -401, 670, -416, 343, -756, 324, -764, 349, -750, 331, -765, 348, -747, 335, -760, 349, -744, 340, -756, 352, -742, 694, -396, 705, -386, 690, -401, 357, -737, 345, -750, 359, -736, 345, -750, 360, -740, 343, -752, 704, -385, 345, -755, 354, -737, 697, -396, 354, -738, 701, -392, 355, -736, 703, -390, 356, -736, 703 ]
+                repeat: *deck_blind_repeat
+            - lambda: 'id(directolor_rf_sent) = true;'
+      - if:
+          condition:
+            lambda: 'return !id(directolor_rf_stale) && command == 11;'
+          then:
+            - remote_transmitter.transmit_rc_switch_raw:
+                transmitter_id: directolor_transmitter
+                code: '000000110111'
+                protocol: &fan_rc_protocol
+                  pulse_length: 10
+                  sync: [51, 37]
+                  zero: [45, 78]
+                  one: [86, 37]
+                  inverted: true
+                repeat: &fan_repeat
+                  times: 12
+                  wait_time: 20ms
+            - lambda: 'id(directolor_rf_sent) = true;'
+      - if:
+          condition:
+            lambda: 'return !id(directolor_rf_stale) && command == 12;'
+          then:
+            - remote_transmitter.transmit_rc_switch_raw:
+                transmitter_id: directolor_transmitter
+                code: '000000101111'
+                protocol: *fan_rc_protocol
+                repeat: *fan_repeat
+            - lambda: 'id(directolor_rf_sent) = true;'
+      - if:
+          condition:
+            lambda: 'return !id(directolor_rf_stale) && command == 13;'
+          then:
+            - remote_transmitter.transmit_rc_switch_raw:
+                transmitter_id: directolor_transmitter
+                code: '000000011111'
+                protocol: *fan_rc_protocol
+                repeat: *fan_repeat
+            - lambda: 'id(directolor_rf_sent) = true;'
+      - if:
+          condition:
+            lambda: 'return !id(directolor_rf_stale) && command == 14;'
+          then:
+            - remote_transmitter.transmit_rc_switch_raw:
+                transmitter_id: directolor_transmitter
+                code: '000000111101'
+                protocol: *fan_rc_protocol
+                repeat: *fan_repeat
+            - lambda: 'id(directolor_rf_sent) = true;'
+      - if:
+          condition:
+            lambda: 'return id(directolor_rf_sent);'
+          then:
+            # Blocks this queued run until the burst has finished. The next
+            # caller then starts immediately. The timeout only covers a
+            # transmitter that never reports completion.
+            - wait_until:
+                condition:
+                  lambda: 'return id(directolor_rf_done) >= id(directolor_rf_expect);'
+                timeout: 5s
+      - if:
+          condition:
+            lambda: 'return !id(directolor_rf_stale) && !id(directolor_rf_sent);'
+          then:
+            - logger.log: "directolor_rf_transmit: unknown command"
+      - lambda: 'id(directolor_rf_done_seq) = token;'
+
+  - id: deck_blind_left_stop
+    mode: restart
+    then:
+      - lambda: |-
+          id(left_move_epoch) += 1;
+          id(left_suppress_autoclose) = true;
+          if (id(deck_blind_left_estimator).current_operation != COVER_OPERATION_IDLE) {
+            auto call = id(deck_blind_left_estimator).make_call();
+            call.set_command_stop();
+            call.perform();
+          }
+          id(left_suppress_autoclose) = false;
+          id(left_rf_token) = ++id(directolor_rf_seq);
+      - script.stop: deck_blind_left_move
+      - script.execute:
+          id: directolor_rf_transmit
+          command: 5
+          token: !lambda 'return id(left_rf_token);'
+          side: 0
+          epoch: 0
+
+  - id: deck_blind_right_stop
+    mode: restart
+    then:
+      - lambda: |-
+          id(right_move_epoch) += 1;
+          id(right_suppress_autoclose) = true;
+          if (id(deck_blind_right_estimator).current_operation != COVER_OPERATION_IDLE) {
+            auto call = id(deck_blind_right_estimator).make_call();
+            call.set_command_stop();
+            call.perform();
+          }
+          id(right_suppress_autoclose) = false;
+          id(right_rf_token) = ++id(directolor_rf_seq);
+      - script.stop: deck_blind_right_move
+      - script.execute:
+          id: directolor_rf_transmit
+          command: 10
+          token: !lambda 'return id(right_rf_token);'
+          side: 0
+          epoch: 0
+
+  - id: deck_blind_left_move
+    mode: restart
+    parameters:
+      target: float
+    then:
+      - lambda: |-
+          id(left_move_epoch) += 1;
+          const float pos = id(deck_blind_left_estimator).position;
+          // Equal to the current position still transmits: close at the
+          // closed end, otherwise open. A lower target always closes.
+          id(left_move_closing) = target <= 0.001f || target < pos - 0.0005f;
+          if (target > 0.001f)
+            id(left_closed_issued) = false;
+          id(left_suppress_autoclose) = true;
+          if (id(deck_blind_left_estimator).current_operation != COVER_OPERATION_IDLE) {
+            auto call = id(deck_blind_left_estimator).make_call();
+            call.set_command_stop();
+            call.perform();
+          }
+          id(left_suppress_autoclose) = false;
+          id(left_rf_token) = ++id(directolor_rf_seq);
+      - script.execute:
+          id: directolor_rf_transmit
+          command: 1
+          token: !lambda 'return id(left_rf_token);'
+          side: 1
+          epoch: !lambda 'return id(left_move_epoch);'
+      - wait_until:
+          condition:
+            lambda: 'return id(directolor_rf_done_seq) >= id(left_rf_token);'
+          timeout: 8s
+      - cover.template.publish:
+          id: deck_blind_left_tilt
+          position: 1.0
+          current_operation: IDLE
+      - delay: ${deck_blind_tilt_duration}
+      - lambda: 'id(left_rf_token) = ++id(directolor_rf_seq);'
+      - script.execute:
+          id: directolor_rf_transmit
+          command: !lambda 'return id(left_move_closing) ? 4 : 3;'
+          token: !lambda 'return id(left_rf_token);'
+          side: 1
+          epoch: !lambda 'return id(left_move_epoch);'
+      - wait_until:
+          condition:
+            lambda: 'return id(directolor_rf_done_seq) >= id(left_rf_token);'
+          timeout: 8s
+      - lambda: |-
+          auto *est = id(deck_blind_left_estimator);
+          const float delta = est->position - target;
+          const bool at_target = delta < 0.001f && delta > -0.001f;
+          const bool endpoint = target <= 0.001f || target >= 0.999f;
+          if (!(endpoint && at_target && est->current_operation == COVER_OPERATION_IDLE)) {
+            auto call = est->make_call();
+            call.set_position(target);
+            call.perform();
+          }
+      - if:
+          condition:
+            lambda: 'return target > 0.001f && target < 0.999f;'
+          then:
+            - wait_until:
+                condition:
+                  lambda: 'return id(deck_blind_left_estimator).current_operation == COVER_OPERATION_IDLE;'
+                timeout: 70s
+            - lambda: 'id(left_rf_token) = ++id(directolor_rf_seq);'
+            - script.execute:
+                id: directolor_rf_transmit
+                command: 5
+                token: !lambda 'return id(left_rf_token);'
+                side: 1
+                epoch: !lambda 'return id(left_move_epoch);'
+      - if:
+          condition:
+            lambda: |-
+              return target <= 0.001f &&
+                     id(deck_blind_left_estimator).position <= 0.001f &&
+                     id(deck_blind_left_estimator).current_operation == COVER_OPERATION_IDLE;
+          then:
+            # Already closed, so on_closed will not run again. The tilt was
+            # just opened and the blind is at the endstop, so close the slats.
+            - cover.close: deck_blind_left_tilt
+
+  - id: deck_blind_right_move
+    mode: restart
+    parameters:
+      target: float
+    then:
+      - lambda: |-
+          id(right_move_epoch) += 1;
+          const float pos = id(deck_blind_right_estimator).position;
+          id(right_move_closing) = target <= 0.001f || target < pos - 0.0005f;
+          if (target > 0.001f)
+            id(right_closed_issued) = false;
+          id(right_suppress_autoclose) = true;
+          if (id(deck_blind_right_estimator).current_operation != COVER_OPERATION_IDLE) {
+            auto call = id(deck_blind_right_estimator).make_call();
+            call.set_command_stop();
+            call.perform();
+          }
+          id(right_suppress_autoclose) = false;
+          id(right_rf_token) = ++id(directolor_rf_seq);
+      - script.execute:
+          id: directolor_rf_transmit
+          command: 6
+          token: !lambda 'return id(right_rf_token);'
+          side: 2
+          epoch: !lambda 'return id(right_move_epoch);'
+      - wait_until:
+          condition:
+            lambda: 'return id(directolor_rf_done_seq) >= id(right_rf_token);'
+          timeout: 8s
+      - cover.template.publish:
+          id: deck_blind_right_tilt
+          position: 1.0
+          current_operation: IDLE
+      - delay: ${deck_blind_tilt_duration}
+      - lambda: 'id(right_rf_token) = ++id(directolor_rf_seq);'
+      - script.execute:
+          id: directolor_rf_transmit
+          command: !lambda 'return id(right_move_closing) ? 9 : 8;'
+          token: !lambda 'return id(right_rf_token);'
+          side: 2
+          epoch: !lambda 'return id(right_move_epoch);'
+      - wait_until:
+          condition:
+            lambda: 'return id(directolor_rf_done_seq) >= id(right_rf_token);'
+          timeout: 8s
+      - lambda: |-
+          auto *est = id(deck_blind_right_estimator);
+          const float delta = est->position - target;
+          const bool at_target = delta < 0.001f && delta > -0.001f;
+          const bool endpoint = target <= 0.001f || target >= 0.999f;
+          if (!(endpoint && at_target && est->current_operation == COVER_OPERATION_IDLE)) {
+            auto call = est->make_call();
+            call.set_position(target);
+            call.perform();
+          }
+      - if:
+          condition:
+            lambda: 'return target > 0.001f && target < 0.999f;'
+          then:
+            - wait_until:
+                condition:
+                  lambda: 'return id(deck_blind_right_estimator).current_operation == COVER_OPERATION_IDLE;'
+                timeout: 75s
+            - lambda: 'id(right_rf_token) = ++id(directolor_rf_seq);'
+            - script.execute:
+                id: directolor_rf_transmit
+                command: 10
+                token: !lambda 'return id(right_rf_token);'
+                side: 2
+                epoch: !lambda 'return id(right_move_epoch);'
+      - if:
+          condition:
+            lambda: |-
+              return target <= 0.001f &&
+                     id(deck_blind_right_estimator).position <= 0.001f &&
+                     id(deck_blind_right_estimator).current_operation == COVER_OPERATION_IDLE;
+          then:
+            - cover.close: deck_blind_right_tilt
 
 cover:
   - platform: template
@@ -158,7 +553,7 @@ cover:
     # correct after reboot. RESTORE only covers the moment before the first
     # loop and does not call open/close (that would be RESTORE_AND_CALL).
     restore_mode: RESTORE
-    assumed_state: True
+    assumed_state: true
     lambda: |-
       const bool left_active = id(deck_blind_left).position > 0.001f ||
           id(deck_blind_left).current_operation != COVER_OPERATION_IDLE;
@@ -168,130 +563,142 @@ cover:
         return COVER_OPEN;
       return COVER_CLOSED;
     open_action:
+      # Both scripts start together. Their bursts take consecutive slots in
+      # directolor_rf_transmit, right then left, with no extra pause.
       then:
-        - cover.open: deck_blind_right
-        - cover.open: deck_blind_left
+        - script.execute:
+            id: deck_blind_right_move
+            target: 1.0
+        - script.execute:
+            id: deck_blind_left_move
+            target: 1.0
     close_action:
       then:
-        - cover.close: deck_blind_right
-        - cover.close: deck_blind_left
+        - script.execute:
+            id: deck_blind_right_move
+            target: 0.0
+        - script.execute:
+            id: deck_blind_left_move
+            target: 0.0
     stop_action:
       then:
-        - cover.stop: deck_blind_right
-        - cover.stop: deck_blind_left
+        - script.execute: deck_blind_right_stop
+        - script.execute: deck_blind_left_stop
+
+  - platform: template
+    name: Deck Blind Left
+    id: deck_blind_left
+    assumed_state: true
+    restore_mode: RESTORE
+    has_position: true
+    lambda: |-
+      if (!id(left_estimator_synced)) {
+        id(left_estimator_synced) = true;
+        // The template restored the position previously saved under this
+        // name. The estimator is a new internal entity and would otherwise
+        // start at 0.5. Copy once, before either publishes a move.
+        id(deck_blind_left_estimator).position = id(deck_blind_left).position;
+        id(deck_blind_left_estimator).current_operation = COVER_OPERATION_IDLE;
+      }
+      auto *est = id(deck_blind_left_estimator);
+      auto *self = id(deck_blind_left);
+      if (self->current_operation != est->current_operation && self->position == est->position) {
+        self->current_operation = est->current_operation;
+        self->publish_state();
+      } else {
+        self->current_operation = est->current_operation;
+      }
+      return est->position;
+    open_action:
+      - script.execute:
+          id: deck_blind_left_move
+          target: 1.0
+    close_action:
+      - script.execute:
+          id: deck_blind_left_move
+          target: 0.0
+    stop_action:
+      - script.execute: deck_blind_left_stop
+    position_action:
+      - script.execute:
+          id: deck_blind_left_move
+          target: !lambda 'return pos;'
+    toggle_action:
+      - if:
+          condition:
+            lambda: 'return id(deck_blind_left_estimator).current_operation != COVER_OPERATION_IDLE;'
+          then:
+            - script.execute: deck_blind_left_stop
+          else:
+            - if:
+                condition:
+                  lambda: |-
+                    return id(deck_blind_left_estimator).position <= 0.001f ||
+                           id(deck_blind_left_estimator).get_last_operation() == COVER_OPERATION_CLOSING;
+                then:
+                  - script.execute:
+                      id: deck_blind_left_move
+                      target: 1.0
+                else:
+                  - script.execute:
+                      id: deck_blind_left_move
+                      target: 0.0
+
+  - platform: template
+    id: deck_blind_left_tilt
+    name: Deck Blind Left Tilt
+    # RESTORE writes the saved position and does not run open_action/close_action.
+    restore_mode: RESTORE
+    optimistic: true
+    assumed_state: true
+    open_action:
+      # Always transmit. There is no settled-state gate.
+      then:
+        - lambda: 'id(left_rf_token) = ++id(directolor_rf_seq);'
+        - script.execute:
+            id: directolor_rf_transmit
+            command: 1
+            token: !lambda 'return id(left_rf_token);'
+            side: 0
+            epoch: 0
+    close_action:
+      then:
+        - if:
+            condition:
+              lambda: 'return id(left_closed_issued);'
+            then:
+              - lambda: 'id(left_rf_token) = ++id(directolor_rf_seq);'
+              - script.execute:
+                  id: directolor_rf_transmit
+                  command: 2
+                  token: !lambda 'return id(left_rf_token);'
+                  side: 0
+                  epoch: 0
+            else:
+              - logger.log: "Warning:  Left Blind has NOT been closed, cannot close Tilt."
 
   - platform: time_based
-    id: deck_blind_left
-    name: Deck Blind Left
-    # Position is restored automatically in time_based setup(). There is no
-    # restore_mode option on this platform. Restore does not run these actions.
+    id: deck_blind_left_estimator
+    name: Deck Blind Left Estimator
+    internal: true
     open_duration: ${deck_blind_left_open_ms}ms
     close_duration: ${deck_blind_left_close_ms}ms
-    has_built_in_endstop: True
-    manual_control: True
+    has_built_in_endstop: true
     open_action:
-      then:
-        - lambda: |-
-            id(left_close_gen) += 1;
-            id(left_open_gen) += 1;
-            id(left_open_active) = id(left_open_gen);
-            id(deck_blind_left).set_close_duration(${deck_blind_left_close_ms});
-            id(deck_blind_left).set_open_duration(${deck_blind_timer_pause_ms});
-        - if:
-            condition:
-              lambda: 'return !id(left_tilt_settled);'
-            then:
-              - cover.open: deck_blind_left_tilt
-        - wait_until:
-            condition:
-              lambda: 'return id(left_tilt_settled);'
-            timeout: ${deck_blind_tilt_wait_timeout}
-        - if:
-            condition:
-              lambda: 'return id(left_open_active) == id(left_open_gen) && id(left_tilt_settled);'
-            then:
-              - lambda: 'id(deck_blind_left).set_open_duration(${deck_blind_left_open_ms});'
-              - remote_transmitter.transmit_raw:
-                  code: [ 4882, -1590, 353, -722, 399, -718, 348, -727, 394, -724, 341, -731, 391, -730, 335, -736, 740, -386, 321, -745, 381, -744, 674, -386, 731, -400, 307, -749, 378, -758, 304, -751, 378, -761, 302, -753, 377, -761, 298, -759, 372, -766, 294, -758, 720, -421, 631, -410, 717, -424, 284, -762, 369, -773, 286, -763, 369, -772, 287, -761, 370, -772, 286, -763, 723, -420, 288, -757, 374, -768, 290, -758, 723, -416, 637, -402, 724, -416, 636, -410, 367 ]
-                  repeat:
-                    times: $deck_blind_retries
-                    wait_time: 10000us
-              - globals.set:
-                  id: left_closed_issued
-                  value: "false"
-            else:
-              - if:
-                  condition:
-                    lambda: 'return id(left_open_active) == id(left_open_gen);'
-                  then:
-                    - logger.log: "Left tilt did not open in time; cancelling the blind move"
-                    - lambda: |-
-                        id(left_suppress_autoclose) = true;
-                        id(deck_blind_left).set_open_duration(${deck_blind_left_open_ms});
-                        id(deck_blind_left).current_operation = COVER_OPERATION_IDLE;
-                        id(deck_blind_left).publish_state();
-                        id(left_suppress_autoclose) = false;
+      - lambda: 'return;'
     close_action:
-      then:
-        - lambda: |-
-            id(left_open_gen) += 1;
-            id(left_close_gen) += 1;
-            id(left_close_active) = id(left_close_gen);
-            id(deck_blind_left).set_open_duration(${deck_blind_left_open_ms});
-            id(deck_blind_left).set_close_duration(${deck_blind_timer_pause_ms});
-        - if:
-            condition:
-              lambda: 'return !id(left_tilt_settled);'
-            then:
-              - cover.open: deck_blind_left_tilt
-        - wait_until:
-            condition:
-              lambda: 'return id(left_tilt_settled);'
-            timeout: ${deck_blind_tilt_wait_timeout}
-        - if:
-            condition:
-              lambda: 'return id(left_close_active) == id(left_close_gen) && id(left_tilt_settled);'
-            then:
-              - lambda: 'id(deck_blind_left).set_close_duration(${deck_blind_left_close_ms});'
-              - remote_transmitter.transmit_raw:
-                  code: [ 4909, -1572, 368, -731, 363, -729, 365, -734, 360, -731, 364, -731, 369, -725, 368, -730, 713, -376, 367, -731, 363, -728, 717, -376, 711, -381, 360, -737, 358, -713, 381, -737, 358, -737, 360, -738, 357, -733, 361, -738, 356, -735, 359, -738, 712, -375, 714, -379, 710, -379, 357, -740, 360, -730, 365, -733, 361, -731, 363, -734, 361, -730, 365, -733, 709, -386, 358, -740, 354, -735, 709, -386, 702, -383, 708, -385, 702, -384, 356, -742, 353 ]
-                  repeat:
-                    times: $deck_blind_retries
-                    wait_time: 10000us
-            else:
-              - if:
-                  condition:
-                    lambda: 'return id(left_close_active) == id(left_close_gen);'
-                  then:
-                    - logger.log: "Left tilt did not open in time; cancelling the blind move"
-                    - lambda: |-
-                        id(left_suppress_autoclose) = true;
-                        id(deck_blind_left).set_close_duration(${deck_blind_left_close_ms});
-                        id(deck_blind_left).current_operation = COVER_OPERATION_IDLE;
-                        id(deck_blind_left).publish_state();
-                        id(left_suppress_autoclose) = false;
+      - lambda: 'return;'
     stop_action:
-      # No tilt open. Restores durations in case a move was still waiting on the tilt.
-      then:
-        - lambda: |-
-            id(left_open_gen) += 1;
-            id(left_close_gen) += 1;
-            id(deck_blind_left).set_open_duration(${deck_blind_left_open_ms});
-            id(deck_blind_left).set_close_duration(${deck_blind_left_close_ms});
-        - remote_transmitter.transmit_raw:
-            code: [ 4909, -1562, 376, -721, 370, -722, 374, -724, 367, -725, 371, -728, 363, -729, 368, -730, 714, -369, 376, -732, 359, -731, 714, -382, 701, -386, 356, -744, 347, -749, 349, -751, 339, -752, 349, -753, 337, -752, 347, -754, 335, -753, 345, -756, 688, -398, 693, -408, 674, -412, 330, -774, 315, -769, 336, -770, 319, -764, 336, -769, 321, -762, 338, -767, 668, -417, 331, -780, 656, -425, 321, -787, 651, -422, 326, -782, 657, -417, 329, -776, 667 ]
-            repeat:
-              times: $deck_blind_retries
-              wait_time: 10000us
+      - lambda: 'return;'
     on_closed:
       # Fires on the transition to closed, including the first publish of a
-      # restored closed position. Tilt RF is skipped until boot has finished,
-      # and while a cancelled open/close publishes idle at position 0.
+      # restored closed position. Tilt RF is skipped until boot has finished
+      # and while a programmatic stop publishes idle at position 0.
       then:
         - if:
             condition:
               lambda: |-
-                return id(deck_blind_left).current_operation == COVER_OPERATION_IDLE &&
+                return id(deck_blind_left_estimator).current_operation == COVER_OPERATION_IDLE &&
                        !id(left_suppress_autoclose);
             then:
               - globals.set:
@@ -304,155 +711,111 @@ cover:
                     - cover.close: deck_blind_left_tilt
 
   - platform: template
-    id: deck_blind_left_tilt
-    name: Deck Blind Left Tilt
-    # RESTORE writes the saved position and does not run open_action/close_action.
+    name: Deck Blind Right
+    id: deck_blind_right
+    assumed_state: true
     restore_mode: RESTORE
-    optimistic: True
-    assumed_state: True
+    has_position: true
+    lambda: |-
+      if (!id(right_estimator_synced)) {
+        id(right_estimator_synced) = true;
+        id(deck_blind_right_estimator).position = id(deck_blind_right).position;
+        id(deck_blind_right_estimator).current_operation = COVER_OPERATION_IDLE;
+      }
+      auto *est = id(deck_blind_right_estimator);
+      auto *self = id(deck_blind_right);
+      if (self->current_operation != est->current_operation && self->position == est->position) {
+        self->current_operation = est->current_operation;
+        self->publish_state();
+      } else {
+        self->current_operation = est->current_operation;
+      }
+      return est->position;
+    open_action:
+      - script.execute:
+          id: deck_blind_right_move
+          target: 1.0
+    close_action:
+      - script.execute:
+          id: deck_blind_right_move
+          target: 0.0
+    stop_action:
+      - script.execute: deck_blind_right_stop
+    position_action:
+      - script.execute:
+          id: deck_blind_right_move
+          target: !lambda 'return pos;'
+    toggle_action:
+      - if:
+          condition:
+            lambda: 'return id(deck_blind_right_estimator).current_operation != COVER_OPERATION_IDLE;'
+          then:
+            - script.execute: deck_blind_right_stop
+          else:
+            - if:
+                condition:
+                  lambda: |-
+                    return id(deck_blind_right_estimator).position <= 0.001f ||
+                           id(deck_blind_right_estimator).get_last_operation() == COVER_OPERATION_CLOSING;
+                then:
+                  - script.execute:
+                      id: deck_blind_right_move
+                      target: 1.0
+                else:
+                  - script.execute:
+                      id: deck_blind_right_move
+                      target: 0.0
+
+  - platform: template
+    id: deck_blind_right_tilt
+    name: Deck Blind Right Tilt
+    restore_mode: RESTORE
+    optimistic: true
+    assumed_state: true
     open_action:
       then:
-        - remote_transmitter.transmit_raw:
-            code: [ 4913, -1576, 374, -740, 347, -739, 374, -739, 347, -739, 374, -740, 347, -745, 368, -744, 693, -392, 368, -745, 343, -743, 717, -393, 690, -391, 366, -747, 341, -745, 368, -745, 341, -749, 368, -746, 340, -746, 372, -741, 347, -739, 373, -739, 697, -385, 721, -386, 697, -394, 366, -747, 340, -745, 367, -746, 341, -745, 367, -746, 341, -744, 724, -384, 697, -387, 368, -746, 340, -746, 367, -745, 698, -384, 721, -386, 695, -387, 719, -391, 342 ]
-            repeat:
-              times: $deck_blind_retries
-              wait_time: 10000us
-        - if:
-            condition:
-              # Already open: repeat the RF but do not clear settled or block a blind move.
-              lambda: 'return !id(left_tilt_settled);'
-            then:
-              - lambda: |-
-                  id(left_tilt_gen) += 1;
-                  id(left_tilt_active) = id(left_tilt_gen);
-              - delay: ${deck_blind_tilt_duration}
-              - lambda: |-
-                  if (id(left_tilt_active) == id(left_tilt_gen))
-                    id(left_tilt_settled) = true;
+        - lambda: 'id(right_rf_token) = ++id(directolor_rf_seq);'
+        - script.execute:
+            id: directolor_rf_transmit
+            command: 6
+            token: !lambda 'return id(right_rf_token);'
+            side: 0
+            epoch: 0
     close_action:
       then:
-        - lambda: 'id(left_tilt_gen) += 1;'
         - if:
             condition:
-              lambda: return id(left_closed_issued);
+              lambda: 'return id(right_closed_issued);'
             then:
-              - lambda: 'id(left_tilt_settled) = false;'
-              - remote_transmitter.transmit_raw:
-                  code: [ 4912, -1573, 376, -740, 345, -738, 375, -741, 344, -739, 374, -742, 344, -744, 370, -746, 688, -393, 370, -747, 337, -745, 717, -396, 683, -394, 367, -748, 338, -745, 369, -747, 337, -749, 369, -748, 336, -746, 374, -743, 342, -740, 375, -740, 693, -385, 723, -389, 690, -397, 366, -749, 336, -747, 367, -750, 336, -745, 369, -748, 338, -744, 723, -389, 690, -391, 367, -749, 335, -746, 722, -388, 693, -385, 722, -390, 689, -388, 372, -745, 339 ]
-                  repeat:
-                    times: $deck_blind_retries
-                    wait_time: 10000us
+              - lambda: 'id(right_rf_token) = ++id(directolor_rf_seq);'
+              - script.execute:
+                  id: directolor_rf_transmit
+                  command: 7
+                  token: !lambda 'return id(right_rf_token);'
+                  side: 0
+                  epoch: 0
             else:
-              - logger.log: "Warning:  Left Blind has NOT been closed, cannot close Tilt."
+              - logger.log: "Warning:  Right Blind has NOT been closed, cannot close Tilt."
 
   - platform: time_based
-    id: deck_blind_right
-    name: Deck Blind Right
-    # Position is restored automatically in time_based setup(). There is no
-    # restore_mode option on this platform. Restore does not run these actions.
+    id: deck_blind_right_estimator
+    name: Deck Blind Right Estimator
+    internal: true
     open_duration: ${deck_blind_right_open_ms}ms
     close_duration: ${deck_blind_right_close_ms}ms
-    has_built_in_endstop: True
-    manual_control: True
+    has_built_in_endstop: true
     open_action:
-      then:
-        - lambda: |-
-            id(right_close_gen) += 1;
-            id(right_open_gen) += 1;
-            id(right_open_active) = id(right_open_gen);
-            id(deck_blind_right).set_close_duration(${deck_blind_right_close_ms});
-            id(deck_blind_right).set_open_duration(${deck_blind_timer_pause_ms});
-        - if:
-            condition:
-              lambda: 'return !id(right_tilt_settled);'
-            then:
-              - cover.open: deck_blind_right_tilt
-        - wait_until:
-            condition:
-              lambda: 'return id(right_tilt_settled);'
-            timeout: ${deck_blind_tilt_wait_timeout}
-        - if:
-            condition:
-              lambda: 'return id(right_open_active) == id(right_open_gen) && id(right_tilt_settled);'
-            then:
-              - lambda: 'id(deck_blind_right).set_open_duration(${deck_blind_right_open_ms});'
-              - remote_transmitter.transmit_raw:
-                  code: [ 4889, -1575, 366, -749, 325, -749, 366, -751, 323, -748, 367, -750, 331, -742, 373, -742, 680, -392, 371, -744, 330, -743, 718, -392, 676, -396, 365, -750, 325, -749, 366, -750, 324, -753, 366, -750, 323, -750, 366, -749, 325, -750, 366, -750, 677, -390, 719, -390, 677, -394, 370, -745, 329, -745, 371, -746, 328, -745, 370, -744, 331, -749, 713, -398, 322, -754, 364, -751, 324, -750, 365, -752, 670, -395, 719, -394, 674, -392, 715, -398, 316  ]
-                  repeat:
-                    times: $deck_blind_retries
-                    wait_time: 10000us
-              - globals.set:
-                  id: right_closed_issued
-                  value: "false"
-            else:
-              - if:
-                  condition:
-                    lambda: 'return id(right_open_active) == id(right_open_gen);'
-                  then:
-                    - logger.log: "Right tilt did not open in time; cancelling the blind move"
-                    - lambda: |-
-                        id(right_suppress_autoclose) = true;
-                        id(deck_blind_right).set_open_duration(${deck_blind_right_open_ms});
-                        id(deck_blind_right).current_operation = COVER_OPERATION_IDLE;
-                        id(deck_blind_right).publish_state();
-                        id(right_suppress_autoclose) = false;
+      - lambda: 'return;'
     close_action:
-      then:
-        - lambda: |-
-            id(right_open_gen) += 1;
-            id(right_close_gen) += 1;
-            id(right_close_active) = id(right_close_gen);
-            id(deck_blind_right).set_open_duration(${deck_blind_right_open_ms});
-            id(deck_blind_right).set_close_duration(${deck_blind_timer_pause_ms});
-        - if:
-            condition:
-              lambda: 'return !id(right_tilt_settled);'
-            then:
-              - cover.open: deck_blind_right_tilt
-        - wait_until:
-            condition:
-              lambda: 'return id(right_tilt_settled);'
-            timeout: ${deck_blind_tilt_wait_timeout}
-        - if:
-            condition:
-              lambda: 'return id(right_close_active) == id(right_close_gen) && id(right_tilt_settled);'
-            then:
-              - lambda: 'id(deck_blind_right).set_close_duration(${deck_blind_right_close_ms});'
-              - remote_transmitter.transmit_raw:
-                  code: [ 4911, -1571, 368, -727, 378, -722, 369, -718, 381, -734, 358, -722, 377, -728, 365, -728, 718, -389, 351, -735, 366, -740, 701, -381, 712, -390, 348, -738, 363, -743, 350, -736, 365, -746, 349, -737, 364, -742, 349, -737, 370, -736, 356, -731, 718, -381, 707, -374, 719, -385, 355, -732, 369, -743, 348, -738, 364, -742, 349, -737, 365, -742, 699, -382, 364, -746, 349, -742, 359, -740, 707, -376, 717, -384, 702, -378, 717, -383, 354, -732, 370 ]
-                  repeat:
-                    times: $deck_blind_retries
-                    wait_time: 10000us
-            else:
-              - if:
-                  condition:
-                    lambda: 'return id(right_close_active) == id(right_close_gen);'
-                  then:
-                    - logger.log: "Right tilt did not open in time; cancelling the blind move"
-                    - lambda: |-
-                        id(right_suppress_autoclose) = true;
-                        id(deck_blind_right).set_close_duration(${deck_blind_right_close_ms});
-                        id(deck_blind_right).current_operation = COVER_OPERATION_IDLE;
-                        id(deck_blind_right).publish_state();
-                        id(right_suppress_autoclose) = false;
+      - lambda: 'return;'
     stop_action:
-      # No tilt open. Restores durations in case a move was still waiting on the tilt.
-      then:
-        - lambda: |-
-            id(right_open_gen) += 1;
-            id(right_close_gen) += 1;
-            id(deck_blind_right).set_open_duration(${deck_blind_right_open_ms});
-            id(deck_blind_right).set_close_duration(${deck_blind_right_close_ms});
-        - remote_transmitter.transmit_raw:
-            code: [ 4872, -1613, 332, -769, 308, -780, 335, -786, 292, -776, 343, -760, 318, -767, 348, -752, 676, -413, 350, -748, 330, -761, 699, -401, 670, -416, 343, -756, 324, -764, 349, -750, 331, -765, 348, -747, 335, -760, 349, -744, 340, -756, 352, -742, 694, -396, 705, -386, 690, -401, 357, -737, 345, -750, 359, -736, 345, -750, 360, -740, 343, -752, 704, -385, 345, -755, 354, -737, 697, -396, 354, -738, 701, -392, 355, -736, 703, -390, 356, -736, 703 ]
-            repeat:
-              times: 12
+      - lambda: 'return;'
     on_closed:
       then:
         - if:
             condition:
               lambda: |-
-                return id(deck_blind_right).current_operation == COVER_OPERATION_IDLE &&
+                return id(deck_blind_right_estimator).current_operation == COVER_OPERATION_IDLE &&
                        !id(right_suppress_autoclose);
             then:
               - globals.set:
@@ -463,43 +826,3 @@ cover:
                     lambda: 'return id(directolor_blinds_boot_complete);'
                   then:
                     - cover.close: deck_blind_right_tilt
-
-  - platform: template
-    id: deck_blind_right_tilt
-    name: Deck Blind Right Tilt
-    restore_mode: RESTORE
-    optimistic: True
-    assumed_state: True
-    open_action:
-      then:
-        - remote_transmitter.transmit_raw:
-            code: [ 4914, -1587, 368, -767, 307, -762, 368, -767, 308, -762, 368, -767, 307, -763, 366, -765, 667, -404, 367, -766, 310, -760, 723, -409, 660, -404, 372, -763, 312, -757, 373, -761, 314, -759, 374, -767, 310, -760, 367, -768, 308, -761, 368, -767, 659, -406, 721, -409, 661, -406, 366, -767, 308, -762, 367, -735, 342, -760, 372, -762, 663, -402, 372, -762, 314, -757, 374, -760, 315, -762, 368, -765, 660, -407, 715, -413, 657, -407, 716, -415, 305 ]
-            repeat:
-              times: 12
-              wait_time: 10000us
-        - if:
-            condition:
-              lambda: 'return !id(right_tilt_settled);'
-            then:
-              - lambda: |-
-                  id(right_tilt_gen) += 1;
-                  id(right_tilt_active) = id(right_tilt_gen);
-              - delay: ${deck_blind_tilt_duration}
-              - lambda: |-
-                  if (id(right_tilt_active) == id(right_tilt_gen))
-                    id(right_tilt_settled) = true;
-    close_action:
-      then:
-        - lambda: 'id(right_tilt_gen) += 1;'
-        - if:
-            condition:
-             lambda: return id(right_closed_issued);
-            then:
-              - lambda: 'id(right_tilt_settled) = false;'
-              - remote_transmitter.transmit_raw:
-                  code: [ 4916, -1587, 367, -750, 337, -749, 368, -751, 336, -750, 367, -734, 354, -749, 369, -750, 692, -392, 368, -751, 336, -750, 723, -391, 690, -392, 371, -746, 341, -745, 373, -745, 342, -747, 374, -750, 337, -749, 368, -750, 337, -750, 368, -749, 689, -394, 722, -391, 691, -394, 367, -751, 335, -751, 367, -751, 336, -750, 373, -746, 692, -390, 372, -746, 342, -747, 374, -746, 341, -750, 716, -398, 685, -396, 715, -398, 685, -396, 366, -753, 335 ]
-                  repeat:
-                    times: 12
-                    wait_time: 10000us
-            else:
-              - logger.log: "Warning:  Right Blind has NOT been closed, cannot close Tilt."
