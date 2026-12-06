@@ -54,6 +54,9 @@ substitutions:
   deck_blind_left_close_ms: "50000"
   deck_blind_right_open_ms: "50000"
   deck_blind_right_close_ms: "52000"
+  # Gap between the 14 raw-frame repeats; was hardcoded 10ms, widened
+  # 2026-12-03 because deck blinds were missing presses.
+  deck_blind_repeat_wait: 40ms
 
 remote_transmitter:
   id: directolor_transmitter
@@ -190,7 +193,7 @@ script:
                 code: [ 4913, -1576, 374, -740, 347, -739, 374, -739, 347, -739, 374, -740, 347, -745, 368, -744, 693, -392, 368, -745, 343, -743, 717, -393, 690, -391, 366, -747, 341, -745, 368, -745, 341, -749, 368, -746, 340, -746, 372, -741, 347, -739, 373, -739, 697, -385, 721, -386, 697, -394, 366, -747, 340, -745, 367, -746, 341, -745, 367, -746, 341, -744, 724, -384, 697, -387, 368, -746, 340, -746, 367, -745, 698, -384, 721, -386, 695, -387, 719, -391, 342 ]
                 repeat: &deck_blind_repeat
                   times: $deck_blind_retries
-                  wait_time: 10ms
+                  wait_time: $deck_blind_repeat_wait
             - lambda: 'id(directolor_rf_sent) = true;'
       - if:
           condition:
