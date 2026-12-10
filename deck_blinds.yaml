@@ -41,7 +41,11 @@
 #
 # Tilt close still refuses to transmit unless that blind is believed closed.
 # Tilt open always transmits. After a real full close the estimator's
-# on_closed closes the tilt. Nothing in on_boot transmits. Positions are
+# on_closed closes the tilt. When the estimator is already closed and idle,
+# on_closed does not run again: the move script waits that side's close
+# duration after the close code, then closes the tilt. The wait is a delay
+# in this restart-mode script, so stop or a new command aborts it before
+# the tilt-close is sent. Nothing in on_boot transmits. Positions are
 # restored and the motors are not commanded.
 #
 # deck_blind_retries is set by the device YAML, not here.
@@ -463,7 +467,11 @@ script:
                      id(deck_blind_left_estimator).current_operation == COVER_OPERATION_IDLE;
           then:
             # Already closed, so on_closed will not run again. The tilt was
-            # just opened and the blind is at the endstop, so close the slats.
+            # just opened and the close code was just sent. Wait out the full
+            # close travel before closing the slats, so the tilt-close does
+            # not interrupt the blind. This delay is in the restart-mode
+            # script: stop or a new command cancels it and skips the tilt-close.
+            - delay: ${deck_blind_left_close_ms}ms
             - cover.close: deck_blind_left_tilt
 
   - id: deck_blind_right_move
@@ -543,6 +551,9 @@ script:
                      id(deck_blind_right_estimator).position <= 0.001f &&
                      id(deck_blind_right_estimator).current_operation == COVER_OPERATION_IDLE;
           then:
+            # Same already-closed case as the left move: wait the full close
+            # travel, then close the slats. Restart or stop cancels the delay.
+            - delay: ${deck_blind_right_close_ms}ms
             - cover.close: deck_blind_right_tilt
 
 cover:
