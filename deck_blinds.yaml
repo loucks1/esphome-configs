@@ -4,10 +4,10 @@
 # set_position runs the same per-side script (mode: restart):
 #   1. Always transmit that side's tilt-open code, even when the tilt is
 #      already believed open and even when the blind command is Close.
-#   2. Wait deck_blind_tilt_duration (the mechanical tilt, 2s).
+#   2. Wait deck_blind_tilt_duration (the mechanical tilt, 3s).
 #   3. Transmit the blind open or close code.
 #   4. Start the internal time_based cover, which only estimates position.
-# A repeat press restarts that script, so the tilt code, the 2s wait, and the
+# A repeat press restarts that script, so the tilt code, the 3s wait, and the
 # blind code are sent again and the estimator's travel clock starts over.
 # Stop, or a command in the other direction, aborts the script first. Stop
 # transmits the stop code only: no tilt-open in front of it.
@@ -33,8 +33,10 @@
 #
 # One 433 MHz transmitter (GPIO14, non_blocking) is shared with the living-room
 # fan. directolor_rf_transmit is mode: queued and does not finish until
-# remote_transmitter's on_complete fires, so the next burst starts only when
-# the previous one has left the air. Callers do not add a gap on top of that.
+# remote_transmitter's on_complete fires and deck_blind_burst_gap has elapsed,
+# so the next burst starts only after the previous one has left the air and
+# the receiver has had that settling pause. Callers do not add a gap on top
+# of that.
 # A blind move tags each burst with a per-side epoch; stop and reverse bump
 # the epoch so a burst that is still queued, but not yet on the air, is
 # dropped instead of going out after the new command.
@@ -52,7 +54,7 @@
 
 substitutions:
   # How long the slats take to finish opening. Override from the device config.
-  deck_blind_tilt_duration: 2s
+  deck_blind_tilt_duration: 3s
   # Milliseconds matching the open_duration / close_duration values below.
   deck_blind_left_open_ms: "50000"
   deck_blind_left_close_ms: "50000"
@@ -61,6 +63,10 @@ substitutions:
   # Gap between the 14 raw-frame repeats; was hardcoded 10ms, widened
   # 2026-12-03 because deck blinds were missing presses.
   deck_blind_repeat_wait: 40ms
+  # Settling pause after a queued burst leaves the air, before the next
+  # burst starts. Override from the device config. Back-to-back commands
+  # were flaky without it; single commands were already reliable.
+  deck_blind_burst_gap: 250ms
 
 remote_transmitter:
   id: directolor_transmitter
@@ -331,13 +337,15 @@ script:
           condition:
             lambda: 'return id(directolor_rf_sent);'
           then:
-            # Blocks this queued run until the burst has finished. The next
-            # caller then starts immediately. The timeout only covers a
-            # transmitter that never reports completion.
+            # Blocks this queued run until the burst has finished, then pauses
+            # deck_blind_burst_gap so the next queued burst does not start
+            # immediately. The timeout only covers a transmitter that never
+            # reports completion.
             - wait_until:
                 condition:
                   lambda: 'return id(directolor_rf_done) >= id(directolor_rf_expect);'
                 timeout: 5s
+            - delay: ${deck_blind_burst_gap}
       - if:
           condition:
             lambda: 'return !id(directolor_rf_stale) && !id(directolor_rf_sent);'
@@ -578,7 +586,8 @@ cover:
       return COVER_CLOSED;
     open_action:
       # Both scripts start together. Their bursts take consecutive slots in
-      # directolor_rf_transmit, right then left, with no extra pause.
+      # directolor_rf_transmit, right then left, separated by
+      # deck_blind_burst_gap.
       then:
         - script.execute:
             id: deck_blind_right_move
