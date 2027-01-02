@@ -41,6 +41,18 @@
 # the epoch so a burst that is still queued, but not yet on the air, is
 # dropped instead of going out after the new command.
 #
+# The same ESP32 also runs the Directolor nRF24 hub. The two radios must not
+# transmit at once. Before a live 433 burst the script holds the hub
+# (directolor_radio.hold_external_tx), waits until the hub grants the air
+# (external_tx_granted, about 2s; on timeout it logs and sends anyway), then
+# transmits. 433 has priority: the hold stays up while more 433 runs are
+# already queued, and is released only when that pending count hits zero.
+# Callers increment directolor_rf_pending immediately before script.execute
+# / execute(), so a burst that is still sitting in the tilt-duration delay
+# is not pending and does not keep the hub held. Directolor may transmit
+# during that mechanical wait. The hub owns the guard gap between radios
+# (default 100 ms). The hub also auto-releases a hold after about 10 s.
+#
 # Tilt close still refuses to transmit unless that blind is believed closed.
 # Tilt open always transmits. After a real full close the estimator's
 # on_closed closes the tilt. When the estimator is already closed and idle,
@@ -67,6 +79,9 @@ substitutions:
   # burst starts. Override from the device config. Back-to-back commands
   # were flaky without it; single commands were already reliable.
   deck_blind_burst_gap: 250ms
+  # Directolor nRF24 hub id on this node. Override from the device config
+  # if the hub is declared under a different id.
+  directolor_radio_id: my_directolor_radio
 
 remote_transmitter:
   id: directolor_transmitter
@@ -149,6 +164,18 @@ globals:
     type: bool
     restore_value: false
     initial_value: "false"
+  # Count of 433 runs that have been queued or are on the air. Incremented
+  # by the caller at execute() time, decremented when that run finishes.
+  # A follow-up burst still waiting in deck_blind_tilt_duration is not
+  # counted: it has not been queued yet.
+  - id: directolor_rf_pending
+    type: int
+    restore_value: false
+    initial_value: "0"
+  - id: directolor_rf_holding
+    type: bool
+    restore_value: false
+    initial_value: "false"
   - id: left_rf_token
     type: int
     restore_value: false
@@ -194,6 +221,31 @@ script:
               (side == 1 && epoch != id(left_move_epoch)) ||
               (side == 2 && epoch != id(right_move_epoch));
           id(directolor_rf_sent) = false;
+      - if:
+          condition:
+            lambda: 'return !id(directolor_rf_stale);'
+          then:
+            # Hold before keying 433 so an in-flight nRF packet can finish
+            # and the hub guard can elapse. Re-holding is safe if a previous
+            # queued burst already kept the hold, or if the hub's 10 s
+            # safety net released it.
+            - directolor_radio.hold_external_tx:
+                id: ${directolor_radio_id}
+            - lambda: 'id(directolor_rf_holding) = true;'
+            - wait_until:
+                condition:
+                  directolor_radio.external_tx_granted:
+                    id: ${directolor_radio_id}
+                timeout: 2s
+            - if:
+                condition:
+                  not:
+                    directolor_radio.external_tx_granted:
+                      id: ${directolor_radio_id}
+                then:
+                  - logger.log:
+                      level: WARN
+                      format: "directolor_rf_transmit: Directolor radio grant timed out; sending 433 anyway"
       - if:
           condition:
             lambda: 'return !id(directolor_rf_stale) && command == 1;'
@@ -352,6 +404,19 @@ script:
           then:
             - logger.log: "directolor_rf_transmit: unknown command"
       - lambda: 'id(directolor_rf_done_seq) = token;'
+      # Drop this run from the pending count after the burst (and the
+      # existing burst gap) have finished. Keep the Directolor hold while
+      # another 433 run is already queued so nRF cannot slip in between
+      # back-to-back bursts. Release only when nothing 433 is waiting.
+      # The tilt-to-open delay has not queued its follow-up yet, so that
+      # wait does not keep the hold.
+      - lambda: |-
+          if (id(directolor_rf_pending) > 0)
+            id(directolor_rf_pending) -= 1;
+          if (id(directolor_rf_pending) == 0 && id(directolor_rf_holding)) {
+            id(${directolor_radio_id}).release_external_tx();
+            id(directolor_rf_holding) = false;
+          }
 
   - id: deck_blind_left_stop
     mode: restart
@@ -367,6 +432,7 @@ script:
           id(left_suppress_autoclose) = false;
           id(left_rf_token) = ++id(directolor_rf_seq);
       - script.stop: deck_blind_left_move
+      - lambda: 'id(directolor_rf_pending) += 1;'
       - script.execute:
           id: directolor_rf_transmit
           command: 5
@@ -388,6 +454,7 @@ script:
           id(right_suppress_autoclose) = false;
           id(right_rf_token) = ++id(directolor_rf_seq);
       - script.stop: deck_blind_right_move
+      - lambda: 'id(directolor_rf_pending) += 1;'
       - script.execute:
           id: directolor_rf_transmit
           command: 10
@@ -416,6 +483,7 @@ script:
           }
           id(left_suppress_autoclose) = false;
           id(left_rf_token) = ++id(directolor_rf_seq);
+      - lambda: 'id(directolor_rf_pending) += 1;'
       - script.execute:
           id: directolor_rf_transmit
           command: 1
@@ -432,6 +500,7 @@ script:
           current_operation: IDLE
       - delay: ${deck_blind_tilt_duration}
       - lambda: 'id(left_rf_token) = ++id(directolor_rf_seq);'
+      - lambda: 'id(directolor_rf_pending) += 1;'
       - script.execute:
           id: directolor_rf_transmit
           command: !lambda 'return id(left_move_closing) ? 4 : 3;'
@@ -461,6 +530,7 @@ script:
                   lambda: 'return id(deck_blind_left_estimator).current_operation == COVER_OPERATION_IDLE;'
                 timeout: 70s
             - lambda: 'id(left_rf_token) = ++id(directolor_rf_seq);'
+            - lambda: 'id(directolor_rf_pending) += 1;'
             - script.execute:
                 id: directolor_rf_transmit
                 command: 5
@@ -501,6 +571,7 @@ script:
           }
           id(right_suppress_autoclose) = false;
           id(right_rf_token) = ++id(directolor_rf_seq);
+      - lambda: 'id(directolor_rf_pending) += 1;'
       - script.execute:
           id: directolor_rf_transmit
           command: 6
@@ -517,6 +588,7 @@ script:
           current_operation: IDLE
       - delay: ${deck_blind_tilt_duration}
       - lambda: 'id(right_rf_token) = ++id(directolor_rf_seq);'
+      - lambda: 'id(directolor_rf_pending) += 1;'
       - script.execute:
           id: directolor_rf_transmit
           command: !lambda 'return id(right_move_closing) ? 9 : 8;'
@@ -546,6 +618,7 @@ script:
                   lambda: 'return id(deck_blind_right_estimator).current_operation == COVER_OPERATION_IDLE;'
                 timeout: 75s
             - lambda: 'id(right_rf_token) = ++id(directolor_rf_seq);'
+            - lambda: 'id(directolor_rf_pending) += 1;'
             - script.execute:
                 id: directolor_rf_transmit
                 command: 10
@@ -678,6 +751,7 @@ cover:
       # Always transmit. There is no settled-state gate.
       then:
         - lambda: 'id(left_rf_token) = ++id(directolor_rf_seq);'
+        - lambda: 'id(directolor_rf_pending) += 1;'
         - script.execute:
             id: directolor_rf_transmit
             command: 1
@@ -691,6 +765,7 @@ cover:
               lambda: 'return id(left_closed_issued);'
             then:
               - lambda: 'id(left_rf_token) = ++id(directolor_rf_seq);'
+              - lambda: 'id(directolor_rf_pending) += 1;'
               - script.execute:
                   id: directolor_rf_transmit
                   command: 2
@@ -798,6 +873,7 @@ cover:
     open_action:
       then:
         - lambda: 'id(right_rf_token) = ++id(directolor_rf_seq);'
+        - lambda: 'id(directolor_rf_pending) += 1;'
         - script.execute:
             id: directolor_rf_transmit
             command: 6
@@ -811,6 +887,7 @@ cover:
               lambda: 'return id(right_closed_issued);'
             then:
               - lambda: 'id(right_rf_token) = ++id(directolor_rf_seq);'
+              - lambda: 'id(directolor_rf_pending) += 1;'
               - script.execute:
                   id: directolor_rf_transmit
                   command: 7
