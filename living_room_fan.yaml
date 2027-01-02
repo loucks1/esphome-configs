@@ -1,6 +1,8 @@
 # Living-room fan. RF goes out through directolor_rf_transmit in deck_blinds.yaml
 # (both packages are loaded on directolor-esphome) so a fan burst cannot overlap
-# a blind burst on the single GPIO14 transmitter.
+# a blind burst on the single GPIO14 transmitter. The fan callback increments
+# directolor_rf_pending before execute() so a queued fan burst keeps the
+# Directolor nRF24 hub held until that burst finishes.
 #
 # Template fan on_turn_on / on_turn_off / on_speed_set are edge triggers: they do
 # not run when the commanded state already matches. Every control() call still
@@ -40,6 +42,10 @@ esphome:
               }
             }
             const int token = ++id(directolor_rf_seq);
+            // Count this run as pending before it is queued, matching the
+            // deck-blind callers. directolor_rf_transmit holds the Directolor
+            // hub until this count returns to zero.
+            id(directolor_rf_pending) += 1;
             // side 0: not part of a blind move, so a blind stop cannot drop it.
             id(directolor_rf_transmit).execute(command, token, 0, 0);
           });
